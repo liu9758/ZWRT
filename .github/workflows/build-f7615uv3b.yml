@@ -13,7 +13,7 @@ concurrency:
   group: build-f7615uv3b-${{ github.ref }}
   cancel-in-progress: true
 
-job:
+jobs:
   build:
     name: immortalwrt-zte-zx279133-zte_f7615uv3b
     runs-on: ubuntu-latest

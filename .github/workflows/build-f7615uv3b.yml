@@ -1,0 +1,139 @@
+name: Build ZWRT for ZTE ZXHN F7615UV3b
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-f7615uv3b.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-f7615uv3b-${{ github.ref }}
+  cancel-in-progress: true
+
+job:
+  build:
+    name: immortalwrt-zte-zx279133-zte_f7615uv3b
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get -qq clean
+          echo "可用空间:"; df -h / "$GITHUB_WORKSPACE" 2>/dev/null | tail -n +1
+
+      - name: Checkout ZWRT source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install required build packages (hard fail)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm bison flex gawk gettext \
+            git curl wget rsync unzip tar file time \
+            libncurses-dev zlib1g-dev libssl-dev libelf-dev \
+            device-tree-compiler squashfs-tools upx-ucl zstd \
+            autoconf automake autopoint libtool pkgconf cmake make \
+            python3 python3-pip python3-setuptools python3-ply \
+            python3-docutils python3-pyelftools swig \
+            gcc-multilib g++-multilib
+          echo "依赖安装完成"; df -h / | tail -1
+
+      - name: Install optional build packages (tolerant)
+        run: |
+          # 逐个安装，个别包名在 Ubuntu 24.04 上不存在也不阻断整体构建
+          for p in ecj antlr3 asciidoc fastjar gnutls-dev gperf help2man intltool \
+                   lib32gcc-s1 libc6-dev-i386 libglib2.0-dev libgmp3-dev libltdl-dev \
+                   libmpc-dev libmpfr-dev libpython3-dev libreadline-dev libyaml-dev \
+                   libz-dev lrzsz mkisofs msmtp nano ninja-build p7zip-full \
+                   patch re2c scons subversion texinfo uglifyjs vim xmlto xxd qemu-utils; do
+            sudo apt-get install -y --no-install-recommends "$p" >/dev/null 2>&1 \
+              && echo "  [ok]   $p" || echo "  [skip] $p"
+          done
+
+      - name: Show target profile context
+        run: |
+          echo "Linux 7.3 内核声明:"
+          grep -E 'LINUX_VERSION-7\.3|LINUX_KERNEL_HASH-7\.3' target/linux/generic/kernel-7.3
+          echo "目标机型定义:"
+          grep -A12 'define Device/zte_f7615uv3b' target/linux/zte/image/boards/community/zte_f7615uv3b.mk
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target profile (zte_f7615uv3b)
+        run: |
+          # 仓库 README 方式二：三行 defconfig，机型默认包自动装配
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y\n' > .config
+          make defconfig
+          echo "=== 关键配置核对 ==="
+          grep -E '^(CONFIG_TARGET_zte|CONFIG_TARGET_PROFILE|CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE|CONFIG_PACKAGE_kmod-zte-npu|CONFIG_PACKAGE_kmod-zte-fnoffload|CONFIG_PACKAGE_zte-core|CONFIG_PACKAGE_kmod-zte-npu-pon|CONFIG_PACKAGE_kmod-mt7915e|CONFIG_PACKAGE_kmod-mt7916-firmware|CONFIG_PACKAGE_zte-wlan-caldata|CONFIG_PACKAGE_luci-base)=' .config
+          # 红线校验：机型、Wi-Fi 驱动、NPU、PON 必须齐全
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y'        .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7916-firmware=y' .config
+          grep -q '^CONFIG_PACKAGE_zte-wlan-caldata=y'     .config
+          grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y'         .config
+          grep -q '^CONFIG_PACKAGE_kmod-zte-npu-pon=y'     .config
+          grep -q '^CONFIG_PACKAGE_luci-base=y'            .config
+          echo "[OK] 机型与核心包校验全部通过"
+
+      - name: Download all sources
+        run: |
+          make download -j"$(nproc)" || make download -j1
+          echo "疑似下载失败的小文件（应为空）:"
+          find dl -size -1024c 2>/dev/null | head -20 || true
+          df -h / | tail -1
+
+      - name: Build firmware
+        run: |
+          make -j"$(nproc)" || {
+            echo "并行编译失败，改用单核 verbose 重试以定位问题"
+            make -j1 V=s
+          }
+
+      - name: Collect and verify artifacts
+        run: |
+          mkdir -p out
+          cp bin/targets/zte/zx279133/*.itb out/
+          cp bin/targets/zte/zx279133/*squashfs-sysupgrade.bin out/
+          cp .config out/.config.zte_f7615uv3b
+          ls -l out
+          echo '### F7615UV3b 固件产物' >> "$GITHUB_STEP_SUMMARY"
+          for f in out/*; do
+            printf -- '- `%s` — %s bytes\n  - sha256 `%s`\n' \
+              "$(basename "$f")" "$(stat -c%s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)" \
+              >> "$GITHUB_STEP_SUMMARY"
+          done
+          # 校验：内存引导包与持久化包必须同时存在（按机型名匹配，不绑定发行版前缀）
+          ls -1 out/*f7615uv3b*initramfs*.itb >/dev/null 2>&1
+          ls -1 out/*f7615uv3b*squashfs-sysupgrade.bin >/dev/null 2>&1
+          echo "[OK] 两类刷机所需产物齐备"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7615uv3b-r${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7615uv3b-logs-r${{ github.run_number }}
+          path: |
+            staging_dir/logs/
+            .config
+          retention-days: 7
+          if-no-files-found: ignore
